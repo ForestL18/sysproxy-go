@@ -72,6 +72,13 @@ var proxyCmd = &cobra.Command{
 			defer stop()
 		}
 
+		opLock, lockErr := acquireOpMutex()
+		if lockErr != nil {
+			fmt.Println("获取互斥锁失败：", lockErr)
+			return
+		}
+		defer opLock.Release()
+
 		err = setProxy(ctx, opts)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -94,6 +101,13 @@ var pacCmd = &cobra.Command{
 			fmt.Println("解析命令参数失败：", err)
 			return
 		}
+		opLock, lockErr := acquireOpMutex()
+		if lockErr != nil {
+			fmt.Println("获取互斥锁失败：", lockErr)
+			return
+		}
+		defer opLock.Release()
+
 		opts.PACURL = pacUrl
 		err = sysproxy.SetPac(opts)
 		if err != nil {
@@ -114,6 +128,13 @@ var disableCmd = &cobra.Command{
 			fmt.Println("解析命令参数失败：", err)
 			return
 		}
+		opLock, lockErr := acquireOpMutex()
+		if lockErr != nil {
+			fmt.Println("获取互斥锁失败：", lockErr)
+			return
+		}
+		defer opLock.Release()
+
 		err = sysproxy.DisableProxy(opts)
 		if err != nil {
 			fmt.Println("取消代理设置失败：", err)

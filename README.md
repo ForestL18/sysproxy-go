@@ -243,3 +243,31 @@ macOS 通过 `networksetup` 设置代理。默认会对所有网络服务生效�
   }
 }
 ```
+
+## Party 开机自启动与互斥协调（Windows）
+
+在 Windows 下可配合 `hold` 与 `boot-guard` 子命令，通过内核命名互斥体（Named Mutex）消除 `RunOnce` 与客户端开机自启动之间的竞态：
+
+- **Party 运行期间持有所有权互斥锁**（可同时监听外部系统代理变更并在父进程退出时自动释放）：
+
+```bash
+sysproxy hold --owner-mutex "Local\MihomoPartySysProxyOwner" --parent-pid <party_pid> --watch
+```
+
+- **开关系统代理时串行化写入**：
+
+```bash
+sysproxy proxy --server 127.0.0.1:7890 --bypass "localhost;127.*" --op-mutex "Local\MihomoPartySysProxyOp"
+sysproxy pac --url http://127.0.0.1:10000/pac --op-mutex "Local\MihomoPartySysProxyOp"
+sysproxy disable --op-mutex "Local\MihomoPartySysProxyOp"
+```
+
+- **开机 `RunOnce` 协调入口**：
+
+```bash
+sysproxy boot-guard --autorun auto --autorun-task mihomo-party --wait-party 15s
+```
+
+行为说明：
+- 未启用 Party 自启动（`--autorun=false` 或未检测到对应计划任务）时：只要当前没有 Party 持有所有权锁，立即持操作锁将系统代理设置为关闭。
+- 已启用 Party 自启动时：等待 Party 接管所有权锁（最长 `--wait-party`），接管后直接退出，由 Party 按上次按钮状态开启或关闭系统代理；若超时仍未启动，则按 `--desired-enable`（默认关闭）兜底。
