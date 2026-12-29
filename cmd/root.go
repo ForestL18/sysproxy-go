@@ -44,8 +44,10 @@ const (
 )
 
 var rootCmd = &cobra.Command{
-	Use:   "sysproxy",
-	Short: "系统代理设置工具",
+	Use:           "sysproxy",
+	Short:         "系统代理设置工具",
+	SilenceErrors: true,
+	SilenceUsage:  true,
 }
 
 func Execute() error {
@@ -55,15 +57,15 @@ func Execute() error {
 var proxyCmd = &cobra.Command{
 	Use:   "proxy",
 	Short: "设置系统代理",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		t := time.Now()
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
 		opts.Proxy = server
 		opts.Bypass = bypass
+		opts.BypassSet = cmd.Flags().Changed("bypass")
 
 		ctx := context.Background()
 		if waitServer {
@@ -72,121 +74,124 @@ var proxyCmd = &cobra.Command{
 			defer stop()
 		}
 
-		opLock, lockErr := acquireOpMutex()
-		if lockErr != nil {
-			fmt.Println("获取互斥锁失败：", lockErr)
-			return
-		}
-		defer opLock.Release()
-
-		err = setProxy(ctx, opts)
+		lock, err := acquireFileLock()
 		if err != nil {
+			return err
+		}
+		defer lock.Release()
+
+		if err := setProxy(ctx, opts); err != nil {
 			if errors.Is(err, context.Canceled) {
-				return
+				return nil
 			}
-			fmt.Println("设置代理失败：", err)
-			return
+			return fmt.Errorf("设置代理失败：%w", err)
+		}
+		if stateFile != "" {
+			if err := markProxyState(true); err != nil {
+				return err
+			}
 		}
 		fmt.Println("代理设置成功，耗时：", time.Since(t))
+		return nil
 	},
 }
 
 var pacCmd = &cobra.Command{
 	Use:   "pac",
 	Short: "设置 PAC 代理",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		t := time.Now()
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
-		opLock, lockErr := acquireOpMutex()
-		if lockErr != nil {
-			fmt.Println("获取互斥锁失败：", lockErr)
-			return
+		lock, err := acquireFileLock()
+		if err != nil {
+			return err
 		}
-		defer opLock.Release()
+		defer lock.Release()
 
 		opts.PACURL = pacUrl
-		err = sysproxy.SetPac(opts)
-		if err != nil {
-			fmt.Println("设置 PAC 代理失败：", err)
-			return
+		if err := sysproxy.SetPac(opts); err != nil {
+			return fmt.Errorf("设置 PAC 代理失败：%w", err)
+		}
+		if stateFile != "" {
+			if err := markProxyState(true); err != nil {
+				return err
+			}
 		}
 		fmt.Println("PAC 代理设置成功，耗时：", time.Since(t))
+		return nil
 	},
 }
 
 var disableCmd = &cobra.Command{
 	Use:   "disable",
 	Short: "取消代理设置",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		t := time.Now()
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
-		opLock, lockErr := acquireOpMutex()
-		if lockErr != nil {
-			fmt.Println("获取互斥锁失败：", lockErr)
-			return
-		}
-		defer opLock.Release()
-
-		err = sysproxy.DisableProxy(opts)
+		lock, err := acquireFileLock()
 		if err != nil {
-			fmt.Println("取消代理设置失败：", err)
-			return
+			return err
+		}
+		defer lock.Release()
+
+		if err := sysproxy.DisableProxy(opts); err != nil {
+			return fmt.Errorf("取消代理设置失败：%w", err)
+		}
+		if stateFile != "" {
+			if err := markProxyState(false); err != nil {
+				return err
+			}
 		}
 		fmt.Println("代理设置已取消，耗时：", time.Since(t))
+		return nil
 	},
 }
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "查看当前代理设置",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
 		status, err := sysproxy.QueryProxySettings(opts)
 		if err != nil {
-			fmt.Println("查询代理设置失败：", err)
-			return
+			return fmt.Errorf("查询代理设置失败：%w", err)
 		}
 		statusJSON, err := json.MarshalIndent(status, "", "  ")
 		if err != nil {
-			fmt.Println("格式化 JSON 失败：", err)
-			return
+			return fmt.Errorf("格式化 JSON 失败：%w", err)
 		}
 		fmt.Println(string(statusJSON))
+		return nil
 	},
 }
 
 var watchCmd = &cobra.Command{
 	Use:   "watch",
 	Short: "监听系统代理设置变更",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
 
 		for {
 			if err := sysproxy.WaitProxySettingsChange(ctx, opts); err != nil {
 				if errors.Is(err, context.Canceled) {
-					return
+					return nil
 				}
-				fmt.Println("监听代理设置失败：", err)
-				return
+				return fmt.Errorf("监听代理设置失败：%w", err)
 			}
 			fmt.Println("update")
 		}
@@ -196,17 +201,17 @@ var watchCmd = &cobra.Command{
 var guardCmd = &cobra.Command{
 	Use:   "guard",
 	Short: "守护系统代理设置，检测到变更后自动恢复",
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 
 		opts, err := commandOptions()
 		if err != nil {
-			fmt.Println("解析命令参数失败：", err)
-			return
+			return fmt.Errorf("解析命令参数失败：%w", err)
 		}
 		opts.Proxy = server
 		opts.Bypass = bypass
+		opts.BypassSet = cmd.Flags().Changed("bypass")
 		opts.PACURL = pacUrl
 		watchOpts := cloneOptions(opts)
 
@@ -219,15 +224,13 @@ var guardCmd = &cobra.Command{
 
 		if err := applyGuardSettings(ctx, mode, opts); err != nil {
 			if errors.Is(err, context.Canceled) {
-				return
+				return nil
 			}
-			fmt.Println("初始设置代理失败：", err)
-			return
+			return fmt.Errorf("初始设置代理失败：%w", err)
 		}
 		expected, err := queryGuardSnapshot(mode, opts)
 		if err != nil {
-			fmt.Println("读取守护目标失败：", err)
-			return
+			return fmt.Errorf("读取守护目标失败：%w", err)
 		}
 		fillGuardApplyOptions(mode, opts, expected)
 		fmt.Println("代理已设置，开始守护...")
@@ -237,15 +240,15 @@ var guardCmd = &cobra.Command{
 			select {
 			case <-ctx.Done():
 				cancelWatch()
-				return
+				return nil
 			case <-watchReady:
 			}
 
 			current, err := queryGuardSnapshot(mode, opts)
 			if err != nil {
-				fmt.Println("检查代理设置失败：", err)
+				fmt.Fprintln(os.Stderr, "检查代理设置失败：", err)
 				if !waitGuardNextChange(ctx, cancelWatch, watchErr) {
-					return
+					return nil
 				}
 				continue
 			}
@@ -254,26 +257,26 @@ var guardCmd = &cobra.Command{
 				fmt.Println("检测到代理设置变更，正在恢复...")
 				if err := applyGuardSettings(ctx, mode, opts); err != nil {
 					if errors.Is(err, context.Canceled) {
-						return
+						return nil
 					}
-					fmt.Println("恢复代理设置失败：", err)
+					fmt.Fprintln(os.Stderr, "恢复代理设置失败：", err)
 					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return
+						return nil
 					}
 					continue
 				}
 				current, err = queryGuardSnapshot(mode, opts)
 				if err != nil {
-					fmt.Println("恢复后检查代理设置失败：", err)
+					fmt.Fprintln(os.Stderr, "恢复后检查代理设置失败：", err)
 					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return
+						return nil
 					}
 					continue
 				}
 				if !reflect.DeepEqual(expected, current) {
-					fmt.Printf("恢复后代理设置仍不匹配：expected=%+v current=%+v\n", expected, current)
+					fmt.Fprintf(os.Stderr, "恢复后代理设置仍不匹配：expected=%+v current=%+v\n", expected, current)
 					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return
+						return nil
 					}
 					continue
 				}
@@ -283,19 +286,18 @@ var guardCmd = &cobra.Command{
 			select {
 			case <-ctx.Done():
 				cancelWatch()
-				return
+				return nil
 			case err := <-watchErr:
 				if err == nil {
 					continue
 				}
 				if errors.Is(err, context.Canceled) {
-					return
+					return nil
 				}
-				fmt.Println("监听代理设置失败：", err)
-				return
+				return fmt.Errorf("监听代理设置失败：%w", err)
 			case <-watchCtx.Done():
 				if ctx.Err() != nil {
-					return
+					return nil
 				}
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -21,6 +22,7 @@ const (
 	INTERNET_PER_CONN_PROXY_SERVER   = 2
 	INTERNET_PER_CONN_PROXY_BYPASS   = 3
 	INTERNET_PER_CONN_AUTOCONFIG_URL = 4
+	INTERNET_PER_CONN_FLAGS_UI       = 10
 
 	PROXY_TYPE_DIRECT         = 1
 	PROXY_TYPE_PROXY          = 2
@@ -33,6 +35,8 @@ var (
 	wininet                  = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW   = wininet.NewProc("InternetSetOptionW")
 	procInternetQueryOptionW = wininet.NewProc("InternetQueryOptionW")
+	kernel32Mem              = windows.NewLazySystemDLL("kernel32.dll")
+	procGlobalFree           = kernel32Mem.NewProc("GlobalFree")
 )
 
 type (
@@ -51,11 +55,6 @@ type (
 )
 
 func refreshAndApplySettings(options []InternetPerConnOption, opt *Options) error {
-	connectionNames, err := getTargetConnections(opt)
-	if err != nil {
-		return err
-	}
-
 	applyConn := func(name string) error {
 		var pszConn *uint16
 		if name != "" {
@@ -86,24 +85,46 @@ func refreshAndApplySettings(options []InternetPerConnOption, opt *Options) erro
 		return nil
 	}
 
-	if resolveConcurrentApply(opt) {
-		if err := applyConcurrent(connectionNames, applyConn); err != nil {
+	// Explicit device or only-active-device: apply directly and fail on error.
+	if opt != nil && opt.Device != "" {
+		if err := applyConn(opt.Device); err != nil {
 			return err
 		}
-		procInternetSetOptionW.Call(0, INTERNET_OPTION_PROXY_SETTINGS_CHANGED, 0, 0)
-		procInternetSetOptionW.Call(0, INTERNET_OPTION_REFRESH, 0, 0)
+		notifyWinInetChanged()
+		return nil
+	}
+	if opt != nil && opt.OnlyActiveDevice {
+		if err := applyConn(""); err != nil {
+			return err
+		}
+		notifyWinInetChanged()
 		return nil
 	}
 
-	for _, name := range connectionNames {
-		if err := applyConn(name); err != nil {
-			return err
+	// Default mode: apply LAN ("") FIRST so stale/broken dial-up or VPN entries
+	// or a missing Connections key can never prevent LAN proxy updates.
+	if err := applyConn(""); err != nil {
+		return err
+	}
+
+	// Best-effort apply to any enumerated dial-up/VPN connections.
+	if connectionNames, err := enumAllConnectionNames(); err == nil && len(connectionNames) > 0 {
+		if resolveConcurrentApply(opt) {
+			_ = applyConcurrent(connectionNames, applyConn)
+		} else {
+			for _, name := range connectionNames {
+				_ = applyConn(name)
+			}
 		}
 	}
 
+	notifyWinInetChanged()
+	return nil
+}
+
+func notifyWinInetChanged() {
 	procInternetSetOptionW.Call(0, INTERNET_OPTION_PROXY_SETTINGS_CHANGED, 0, 0)
 	procInternetSetOptionW.Call(0, INTERNET_OPTION_REFRESH, 0, 0)
-	return nil
 }
 
 func applyConcurrent(connectionNames []string, apply func(string) error) error {
@@ -126,13 +147,15 @@ func applyConcurrent(connectionNames []string, apply func(string) error) error {
 	var wg sync.WaitGroup
 
 	for range workerCount {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			for name := range jobs {
 				if err := apply(name); err != nil {
 					errCh <- err
 				}
 			}
-		})
+		}()
 	}
 
 	for _, name := range connectionNames {
@@ -150,23 +173,6 @@ func applyConcurrent(connectionNames []string, apply func(string) error) error {
 	}
 
 	return nil
-}
-
-func getTargetConnections(opt *Options) ([]string, error) {
-	if opt != nil && opt.Device != "" {
-		return []string{opt.Device}, nil
-	}
-	if opt != nil && opt.OnlyActiveDevice {
-		return []string{""}, nil
-	}
-
-	connectionNames, err := enumAllConnectionNames()
-	if err != nil {
-		return nil, fmt.Errorf("获取连接名失败：%v", err)
-	}
-
-	connectionNames = append(connectionNames, "")
-	return connectionNames, nil
 }
 
 func DisableProxy(opt *Options) error {
@@ -187,11 +193,13 @@ func SetProxy(opt *Options) error {
 
 	proxy := ""
 	bypass := ""
+	bypassSet := false
 	if opt != nil {
 		proxy = opt.Proxy
 		bypass = opt.Bypass
+		bypassSet = opt.BypassSet
 	}
-	if proxy == "" || bypass == "" {
+	if proxy == "" || (!bypassSet && bypass == "") {
 		config, err := QueryProxySettings(nil)
 		if err != nil {
 			return err
@@ -200,9 +208,12 @@ func SetProxy(opt *Options) error {
 		if proxy == "" {
 			proxy = config.Proxy.Servers["http_server"]
 		}
-		if bypass == "" {
+		if !bypassSet && bypass == "" {
 			bypass = config.Proxy.Bypass
 		}
+	}
+	if proxy == "" {
+		return fmt.Errorf("代理服务器地址不能为空")
 	}
 	proxyPtr, err := syscall.UTF16PtrFromString(proxy)
 	if err != nil {
@@ -214,7 +225,7 @@ func SetProxy(opt *Options) error {
 	}
 
 	return refreshAndApplySettings([]InternetPerConnOption{
-		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_PROXY},
+		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT},
 		{dwOption: INTERNET_PER_CONN_PROXY_SERVER, dwValue: uintptr(unsafe.Pointer(proxyPtr))},
 		{dwOption: INTERNET_PER_CONN_PROXY_BYPASS, dwValue: uintptr(unsafe.Pointer(bypassPtr))},
 	}, opt)
@@ -230,9 +241,14 @@ func SetPac(opt *Options) error {
 		pacUrl = opt.PACURL
 	}
 	if pacUrl == "" {
-		return refreshAndApplySettings([]InternetPerConnOption{
-			{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_AUTO_PROXY_URL},
-		}, opt)
+		config, err := QueryProxySettings(nil)
+		if err != nil {
+			return err
+		}
+		pacUrl = config.PAC.URL
+	}
+	if pacUrl == "" {
+		return fmt.Errorf("PAC 地址不能为空")
 	}
 	pacPtr, err := syscall.UTF16PtrFromString(pacUrl)
 	if err != nil {
@@ -240,7 +256,7 @@ func SetPac(opt *Options) error {
 	}
 
 	return refreshAndApplySettings([]InternetPerConnOption{
-		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_AUTO_PROXY_URL},
+		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT},
 		{dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL, dwValue: uintptr(unsafe.Pointer(pacPtr))},
 	}, opt)
 }
@@ -254,7 +270,7 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 	}
 
 	options := [4]InternetPerConnOption{
-		{dwOption: INTERNET_PER_CONN_FLAGS},
+		{dwOption: INTERNET_PER_CONN_FLAGS_UI},
 		{dwOption: INTERNET_PER_CONN_PROXY_SERVER},
 		{dwOption: INTERNET_PER_CONN_PROXY_BYPASS},
 		{dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL},
@@ -266,13 +282,28 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 		pOptions:      &options[0],
 	}
 
-	if ret, _, err := procInternetQueryOptionW.Call(
+	if ret, _, _ := procInternetQueryOptionW.Call(
 		0,
 		INTERNET_OPTION_PER_CONNECTION_OPTION,
 		uintptr(unsafe.Pointer(&list)),
 		uintptr(unsafe.Pointer(&list.dwSize))); ret == 0 {
-		return nil, fmt.Errorf("查询失败：%v", err)
+		// Fallback to INTERNET_PER_CONN_FLAGS for older Windows versions.
+		options[0].dwOption = INTERNET_PER_CONN_FLAGS
+		list.dwSize = uint32(unsafe.Sizeof(InternetPerConnOptionList{}))
+		if ret, _, err := procInternetQueryOptionW.Call(
+			0,
+			INTERNET_OPTION_PER_CONNECTION_OPTION,
+			uintptr(unsafe.Pointer(&list)),
+			uintptr(unsafe.Pointer(&list.dwSize))); ret == 0 {
+			return nil, fmt.Errorf("查询失败：%v", err)
+		}
 	}
+
+	defer func() {
+		globalFree(options[1].dwValue)
+		globalFree(options[2].dwValue)
+		globalFree(options[3].dwValue)
+	}()
 
 	flags := uint32(options[0].dwValue)
 	config := &ProxyConfig{}
@@ -326,11 +357,13 @@ func setProxyRegistry(opt *Options) error {
 
 	proxy := ""
 	bypass := ""
+	bypassSet := false
 	if opt != nil {
 		proxy = opt.Proxy
 		bypass = opt.Bypass
+		bypassSet = opt.BypassSet
 	}
-	if proxy == "" || bypass == "" {
+	if proxy == "" || (!bypassSet && bypass == "") {
 		config, err := queryProxySettingsRegistry(opt)
 		if err != nil {
 			return err
@@ -339,9 +372,12 @@ func setProxyRegistry(opt *Options) error {
 		if proxy == "" {
 			proxy = config.Proxy.Servers["http_server"]
 		}
-		if bypass == "" {
+		if !bypassSet && bypass == "" {
 			bypass = config.Proxy.Bypass
 		}
+	}
+	if proxy == "" {
+		return fmt.Errorf("代理服务器地址不能为空")
 	}
 
 	key, err := openOptionsUserKey(internetSettingsRegistryPath, registry.SET_VALUE, opt)
@@ -381,6 +417,9 @@ func setPacRegistry(opt *Options) error {
 		}
 		pacUrl = config.PAC.URL
 	}
+	if pacUrl == "" {
+		return fmt.Errorf("PAC 地址不能为空")
+	}
 
 	key, err := openOptionsUserKey(internetSettingsRegistryPath, registry.SET_VALUE, opt)
 	if err != nil {
@@ -393,9 +432,6 @@ func setPacRegistry(opt *Options) error {
 	}
 	if err := key.SetDWordValue("AutoDetect", 0); err != nil {
 		return err
-	}
-	if pacUrl == "" {
-		return nil
 	}
 	return key.SetStringValue("AutoConfigURL", pacUrl)
 }
@@ -464,16 +500,23 @@ func getString(val uintptr) string {
 	if val == 0 {
 		return ""
 	}
-	return syscall.UTF16ToString(*(*[]uint16)(unsafe.Pointer(&struct {
-		addr uintptr
-		len  int
-		cap  int
-	}{val, 1024, 1024})))
+	//nolint:unsafeptr // WinINet allocates NUL-terminated UTF-16 strings via GlobalAlloc.
+	return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(val)))
+}
+
+func globalFree(val uintptr) {
+	if val == 0 {
+		return
+	}
+	_, _, _ = procGlobalFree.Call(val)
 }
 
 func enumAllConnectionNames() ([]string, error) {
 	key, err := openCurrentUserKey(`Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections`, registry.READ)
 	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer key.Close()

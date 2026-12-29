@@ -18,16 +18,15 @@ var (
 var serverCmd = &cobra.Command{
 	Use:   "server",
 	Short: "启动监听服务",
-	Run: func(cmd *cobra.Command, args []string) {
-		err := sysproxyserver.Start(sysproxyserver.Options{
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := sysproxyserver.Start(sysproxyserver.Options{
 			Network: listenNetwork,
 			Address: listenAddress,
-		})
-		if err != nil {
-			fmt.Println("启动代理服务失败：", err)
-			return
+		}); err != nil {
+			return fmt.Errorf("启动代理服务失败：%w", err)
 		}
 		fmt.Println("代理服务已启动")
+		return nil
 	},
 }
 

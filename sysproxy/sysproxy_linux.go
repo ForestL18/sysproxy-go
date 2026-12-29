@@ -68,11 +68,13 @@ func DisableProxy(opt *Options) error {
 func SetProxy(opt *Options) error {
 	proxy := ""
 	bypass := ""
+	bypassSet := false
 	if opt != nil {
 		proxy = opt.Proxy
 		bypass = opt.Bypass
+		bypassSet = opt.BypassSet
 	}
-	if proxy == "" || bypass == "" {
+	if proxy == "" || (!bypassSet && bypass == "") {
 		config, err := QueryProxySettings(opt)
 		if err != nil {
 			return err
@@ -81,9 +83,12 @@ func SetProxy(opt *Options) error {
 		if proxy == "" {
 			proxy = config.Proxy.Servers["http_server"]
 		}
-		if bypass == "" {
+		if !bypassSet && bypass == "" {
 			bypass = config.Proxy.Bypass
 		}
+	}
+	if proxy == "" {
+		return fmt.Errorf("代理服务器地址不能为空")
 	}
 	e := &Environment{}
 	if err := e.Init(opt); err != nil {
@@ -126,6 +131,9 @@ func SetPac(opt *Options) error {
 			return err
 		}
 		pacUrl = currentConfig.PAC.URL
+	}
+	if pacUrl == "" {
+		return fmt.Errorf("PAC 地址不能为空")
 	}
 
 	config := &ProxyConfig{}
@@ -210,6 +218,33 @@ func queryGnomeSettings(e *Environment) (*ProxyConfig, error) {
 	return config, nil
 }
 
+func normalizeLinuxBypass(bypass string) []string {
+	parts := strings.FieldsFunc(bypass, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+	return items
+}
+
+func formatGnomeIgnoreHosts(items []string) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		escaped := strings.ReplaceAll(item, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `'`, `\'`)
+		quoted[i] = "'" + escaped + "'"
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
 func setGnomeProxy(e *Environment, config *ProxyConfig) error {
 	if err := execGsettings(e, "org.gnome.system.proxy", "mode", "manual"); err != nil {
 		return err
@@ -223,7 +258,6 @@ func setGnomeProxy(e *Environment, config *ProxyConfig) error {
 	}
 
 	for proxyType, addr := range proxyTypes {
-		fmt.Println(proxyType, addr)
 		if addr.host != "" {
 			if err := execGsettings(e, fmt.Sprintf("org.gnome.system.proxy.%s", proxyType), "host", addr.host); err != nil {
 				return err
@@ -234,11 +268,9 @@ func setGnomeProxy(e *Environment, config *ProxyConfig) error {
 		}
 	}
 
-	if config.Proxy.Bypass != "" {
-		bypassList := fmt.Sprintf("['%s']", strings.Join(strings.Split(config.Proxy.Bypass, ","), "','"))
-		if err := execGsettings(e, "org.gnome.system.proxy", "ignore-hosts", bypassList); err != nil {
-			return err
-		}
+	bypassList := formatGnomeIgnoreHosts(normalizeLinuxBypass(config.Proxy.Bypass))
+	if err := execGsettings(e, "org.gnome.system.proxy", "ignore-hosts", bypassList); err != nil {
+		return err
 	}
 
 	return execGsettings(e, "org.gnome.system.proxy", "use-same-proxy", fmt.Sprintf("%v", config.Proxy.SameForAll))
@@ -334,7 +366,8 @@ func setKDEProxy(e *Environment, config *ProxyConfig) error {
 		}
 	}
 
-	if err := execKDEConfig(e, cmd, "NoProxyFor", config.Proxy.Bypass, group); err != nil {
+	kdeBypass := strings.Join(normalizeLinuxBypass(config.Proxy.Bypass), ",")
+	if err := execKDEConfig(e, cmd, "NoProxyFor", kdeBypass, group); err != nil {
 		return err
 	}
 

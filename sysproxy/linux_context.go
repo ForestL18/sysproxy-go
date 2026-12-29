@@ -64,6 +64,8 @@ func newLinuxExecContext(opt *Options) (*linuxExecContext, error) {
 		}
 		ctx.envMap = envMap
 		ensureLinuxSessionEnv(envMap, ctx.uid)
+	} else if envMap["XDG_CURRENT_DESKTOP"] == "" || envMap["DBUS_SESSION_BUS_ADDRESS"] == "" {
+		ensureLinuxSessionEnv(envMap, ctx.uid)
 	}
 
 	ctx.env = envMapToSlice(ctx.envMap)

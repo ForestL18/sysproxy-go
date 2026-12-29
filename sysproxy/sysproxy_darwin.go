@@ -7,11 +7,15 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 )
+
+const networksetupBin = "/usr/sbin/networksetup"
 
 func DisableProxy(opt *Options) error {
 	services, err := getTargetServices(opt)
@@ -26,17 +30,22 @@ func DisableProxy(opt *Options) error {
 		{"-setsocksfirewallproxystate", "off"},
 	}
 
-	return applyNetworkServices(services, commands, resolveConcurrentApply(opt))
+	allowPartial := opt == nil || opt.Device == ""
+	return withNetworksetupPrivilege(func() error {
+		return applyNetworkServices(services, commands, resolveConcurrentApply(opt), allowPartial)
+	})
 }
 
 func SetProxy(opt *Options) error {
 	proxy := ""
 	bypass := ""
+	bypassSet := false
 	if opt != nil {
 		proxy = opt.Proxy
 		bypass = opt.Bypass
+		bypassSet = opt.BypassSet
 	}
-	if proxy == "" || bypass == "" {
+	if proxy == "" || (!bypassSet && bypass == "") {
 		config, err := QueryProxySettings(opt)
 		if err != nil {
 			return err
@@ -45,7 +54,7 @@ func SetProxy(opt *Options) error {
 		if proxy == "" {
 			proxy = config.Proxy.Servers["http_server"]
 		}
-		if bypass == "" {
+		if !bypassSet && bypass == "" {
 			bypass = config.Proxy.Bypass
 		}
 	}
@@ -60,16 +69,24 @@ func SetProxy(opt *Options) error {
 		return err
 	}
 
+	bypassArgs := normalizeBypassItems(bypass)
+	if len(bypassArgs) == 0 {
+		bypassArgs = []string{"Empty"}
+	}
+
 	commands := [][]string{
 		{"-setautoproxystate", "off"},
 		{"-setproxyautodiscovery", "off"},
 		{"-setwebproxy", addr.host, addr.port},
 		{"-setsecurewebproxy", addr.host, addr.port},
 		{"-setsocksfirewallproxy", addr.host, addr.port},
-		append([]string{"-setproxybypassdomains"}, strings.Split(bypass, ",")...),
+		append([]string{"-setproxybypassdomains"}, bypassArgs...),
 	}
 
-	return applyNetworkServices(services, commands, resolveConcurrentApply(opt))
+	allowPartial := opt == nil || opt.Device == ""
+	return withNetworksetupPrivilege(func() error {
+		return applyNetworkServices(services, commands, resolveConcurrentApply(opt), allowPartial)
+	})
 }
 
 func SetPac(opt *Options) error {
@@ -84,6 +101,9 @@ func SetPac(opt *Options) error {
 		}
 		pacUrl = config.PAC.URL
 	}
+	if pacUrl == "" {
+		return fmt.Errorf("PAC 地址不能为空")
+	}
 
 	services, err := getTargetServices(opt)
 	if err != nil {
@@ -94,12 +114,15 @@ func SetPac(opt *Options) error {
 		{"-setwebproxystate", "off"},
 		{"-setsecurewebproxystate", "off"},
 		{"-setsocksfirewallproxystate", "off"},
+		{"-setproxyautodiscovery", "off"},
 		{"-setautoproxyurl", pacUrl},
 		{"-setautoproxystate", "on"},
-		{"-setproxyautodiscovery", "on"},
 	}
 
-	return applyNetworkServices(services, commands, resolveConcurrentApply(opt))
+	allowPartial := opt == nil || opt.Device == ""
+	return withNetworksetupPrivilege(func() error {
+		return applyNetworkServices(services, commands, resolveConcurrentApply(opt), allowPartial)
+	})
 }
 
 func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
@@ -112,7 +135,7 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 	config := &ProxyConfig{}
 	config.Proxy.Servers = make(map[string]string)
 
-	output, err := exec.Command("networksetup", "-getautoproxyurl", service).Output()
+	output, err := exec.Command(networksetupBin, "-getautoproxyurl", service).Output()
 	if err == nil && strings.Contains(string(output), "Enabled: Yes") {
 		config.PAC.Enable = true
 		lines := strings.SplitSeq(string(output), "\n")
@@ -124,35 +147,50 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 		}
 	}
 
-	if enabled, host, port := parseProxy(exec.Command("networksetup", "-getwebproxy", service)); enabled {
+	if enabled, host, port := parseProxy(exec.Command(networksetupBin, "-getwebproxy", service)); enabled {
 		config.Proxy.Enable = true
 		if addr := FormatServer(host, port); addr != "" {
 			config.Proxy.Servers["http_server"] = addr
 		}
 	}
 
-	if enabled, host, port := parseProxy(exec.Command("networksetup", "-getsecurewebproxy", service)); enabled {
+	if enabled, host, port := parseProxy(exec.Command(networksetupBin, "-getsecurewebproxy", service)); enabled {
 		config.Proxy.Enable = true
 		if addr := FormatServer(host, port); addr != "" {
 			config.Proxy.Servers["https_server"] = addr
 		}
 	}
 
-	if enabled, host, port := parseProxy(exec.Command("networksetup", "-getsocksfirewallproxy", service)); enabled {
+	if enabled, host, port := parseProxy(exec.Command(networksetupBin, "-getsocksfirewallproxy", service)); enabled {
 		config.Proxy.Enable = true
 		if addr := FormatServer(host, port); addr != "" {
 			config.Proxy.Servers["socks_server"] = addr
 		}
 	}
 
-	if output, err := exec.Command("networksetup", "-getproxybypassdomains", service).Output(); err == nil {
-		bypass := strings.ReplaceAll(strings.TrimSpace(string(output)), "\n", ",")
-		if bypass != "" {
+	if output, err := exec.Command(networksetupBin, "-getproxybypassdomains", service).Output(); err == nil {
+		raw := strings.TrimSpace(string(output))
+		if raw != "" && !strings.HasPrefix(raw, "There aren't any bypass domains") {
+			bypass := strings.ReplaceAll(raw, "\n", ",")
 			config.Proxy.Bypass = bypass
 		}
 	}
 
 	return config, nil
+}
+
+func normalizeBypassItems(bypass string) []string {
+	parts := strings.FieldsFunc(bypass, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			items = append(items, trimmed)
+		}
+	}
+	return items
 }
 
 func getTargetServices(opt *Options) ([]string, error) {
@@ -193,7 +231,7 @@ func getNetworkServices(onlyActiveDevice bool) ([]string, error) {
 		}
 	}
 
-	cmd := exec.Command("networksetup", "-listnetworkserviceorder")
+	cmd := exec.Command(networksetupBin, "-listnetworkserviceorder")
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("无法执行 networksetup 命令：%w", err)
@@ -256,6 +294,19 @@ func getNetworkServices(onlyActiveDevice bool) ([]string, error) {
 	return services, nil
 }
 
+func newNetworksetupCmd(args ...string) *exec.Cmd {
+	cmd := exec.Command(networksetupBin, args...)
+	if os.Geteuid() == 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid: 0,
+				Gid: 0,
+			},
+		}
+	}
+	return cmd
+}
+
 func execNetworksetupConcurrent(service string, commands [][]string) error {
 	errChan := make(chan error, len(commands))
 	var wg sync.WaitGroup
@@ -264,7 +315,7 @@ func execNetworksetupConcurrent(service string, commands [][]string) error {
 		wg.Add(1)
 		go func(args []string) {
 			defer wg.Done()
-			if err := exec.Command("networksetup", args...).Run(); err != nil {
+			if err := newNetworksetupCmd(args...).Run(); err != nil {
 				errChan <- fmt.Errorf("执行 networksetup %v 时出错，服务 %s: %w", args, service, err)
 			}
 		}(append([]string{cmd[0]}, append([]string{service}, cmd[1:]...)...))
@@ -287,45 +338,70 @@ func execNetworksetupConcurrent(service string, commands [][]string) error {
 func execNetworksetupSerial(service string, commands [][]string) error {
 	for _, cmd := range commands {
 		args := append([]string{cmd[0]}, append([]string{service}, cmd[1:]...)...)
-		if err := exec.Command("networksetup", args...).Run(); err != nil {
+		if err := newNetworksetupCmd(args...).Run(); err != nil {
 			return fmt.Errorf("执行 networksetup %v 时出错，服务 %s: %w", args, service, err)
 		}
 	}
 	return nil
 }
 
-func applyNetworkServices(services []string, commands [][]string, concurrent bool) error {
+func applyNetworkServices(services []string, commands [][]string, concurrent bool, allowPartial bool) error {
 	if !concurrent {
+		var firstErr error
+		successCount := 0
 		for _, service := range services {
 			if err := execNetworksetupSerial(service, commands); err != nil {
-				return err
+				if firstErr == nil {
+					firstErr = err
+				}
+				if !allowPartial {
+					return err
+				}
+			} else {
+				successCount++
 			}
+		}
+		if successCount == 0 && firstErr != nil {
+			return firstErr
 		}
 		return nil
 	}
 
-	errChan := make(chan error, len(services))
+	type svcResult struct {
+		err error
+	}
+	resChan := make(chan svcResult, len(services))
 	var wg sync.WaitGroup
 
 	for _, service := range services {
 		wg.Add(1)
 		go func(svc string) {
 			defer wg.Done()
-			if err := execNetworksetupConcurrent(svc, commands); err != nil {
-				errChan <- err
-			}
+			resChan <- svcResult{err: execNetworksetupConcurrent(svc, commands)}
 		}(service)
 	}
 
 	go func() {
 		wg.Wait()
-		close(errChan)
+		close(resChan)
 	}()
 
-	for err := range errChan {
-		if err != nil {
-			return err
+	var firstErr error
+	successCount := 0
+	for res := range resChan {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+			}
+		} else {
+			successCount++
 		}
+	}
+	if !allowPartial && firstErr != nil {
+		return firstErr
+	}
+	if successCount == 0 && firstErr != nil {
+		return firstErr
 	}
 	return nil
 }

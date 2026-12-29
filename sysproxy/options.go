@@ -5,6 +5,7 @@ import "runtime"
 type Options struct {
 	Proxy            string
 	Bypass           string
+	BypassSet        bool
 	PACURL           string
 	Device           string
 	OnlyActiveDevice bool

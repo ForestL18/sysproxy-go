@@ -244,30 +244,36 @@ macOS 通过 `networksetup` 设置代理。默认会对所有网络服务生效�
 }
 ```
 
-## Party 开机自启动与互斥协调（Windows）
+## Party 开机自启动与跨平台守卫协调（Windows / macOS / Linux）
 
-在 Windows 下可配合 `hold` 与 `boot-guard` 子命令，通过内核命名互斥体（Named Mutex）消除 `RunOnce` 与客户端开机自启动之间的竞态：
+无需任何后台常驻进程，通过跨进程文件锁（`--lock-file`）、原子状态文件（`--state-file`）与系统启动会话 ID（Boot ID）协调开机状态：
 
-- **Party 运行期间持有所有权互斥锁**（可同时监听外部系统代理变更并在父进程退出时自动释放）：
-
-```bash
-sysproxy hold --owner-mutex "Local\MihomoPartySysProxyOwner" --parent-pid <party_pid> --watch
-```
-
-- **开关系统代理时串行化写入**：
+- **Party 启动时立即声明接管当前开机会话**：
 
 ```bash
-sysproxy proxy --server 127.0.0.1:7890 --bypass "localhost;127.*" --op-mutex "Local\MihomoPartySysProxyOp"
-sysproxy pac --url http://127.0.0.1:10000/pac --op-mutex "Local\MihomoPartySysProxyOp"
-sysproxy disable --op-mutex "Local\MihomoPartySysProxyOp"
+sysproxy claim --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
 ```
 
-- **开机 `RunOnce` 协调入口**：
+- **开关自启动时同步状态**：
 
 ```bash
-sysproxy boot-guard --autorun auto --autorun-task mihomo-party --wait-party 15s
+sysproxy set-autorun --enabled true --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
 ```
+
+- **开关系统代理时原子更新状态与开机守卫**：
+
+```bash
+sysproxy proxy --server 127.0.0.1:7890 --bypass "localhost;127.*" --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
+sysproxy pac --url http://127.0.0.1:10000/pac --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
+sysproxy disable --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
+```
+
+- **开机自动执行的 `boot-guard`**：
+  - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MihomoPartySysProxyGuard`
+  - macOS：`~/Library/LaunchAgents/party.mihomo.sysproxy-guard.plist`
+  - Linux：`$XDG_CONFIG_HOME/autostart/mihomo-party-sysproxy-guard.desktop`
 
 行为说明：
-- 未启用 Party 自启动（`--autorun=false` 或未检测到对应计划任务）时：只要当前没有 Party 持有所有权锁，立即持操作锁将系统代理设置为关闭。
-- 已启用 Party 自启动时：等待 Party 接管所有权锁（最长 `--wait-party`），接管后直接退出，由 Party 按上次按钮状态开启或关闭系统代理；若超时仍未启动，则按 `--desired-enable`（默认关闭）兜底。
+- 若当前开机会话已被 Party `claim`（`boot_id` 一致），立即退出且保留代理与守卫项。
+- 未启用 Party 自启动时：立即关闭系统代理，仅在关闭成功后移除开机守卫项。
+- 已启用 Party 自启动时：等待 Party 接管（最长 `--wait-party`，默认 `30s`），接管后直接退出；超时仍未启动则兜底关闭系统代理并移除守卫项。
