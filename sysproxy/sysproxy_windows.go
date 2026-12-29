@@ -5,6 +5,7 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -37,6 +38,9 @@ var (
 	procInternetQueryOptionW = wininet.NewProc("InternetQueryOptionW")
 	kernel32Mem              = windows.NewLazySystemDLL("kernel32.dll")
 	procGlobalFree           = kernel32Mem.NewProc("GlobalFree")
+	procLstrlenW             = kernel32Mem.NewProc("lstrlenW")
+	ntdllMem                 = windows.NewLazySystemDLL("ntdll.dll")
+	procRtlMoveMemory        = ntdllMem.NewProc("RtlMoveMemory")
 )
 
 type (
@@ -75,11 +79,14 @@ func refreshAndApplySettings(options []InternetPerConnOption, opt *Options) erro
 			pOptions:      &localOptions[0],
 		}
 
-		if ret, _, err := procInternetSetOptionW.Call(
+		ret, _, err := procInternetSetOptionW.Call(
 			0,
 			INTERNET_OPTION_PER_CONNECTION_OPTION,
 			uintptr(unsafe.Pointer(&list)),
-			unsafe.Sizeof(list)); ret == 0 {
+			unsafe.Sizeof(list))
+		runtime.KeepAlive(pszConn)
+		runtime.KeepAlive(localOptions)
+		if ret == 0 {
 			return fmt.Errorf("设置 %s 连接失败：%v", name, err)
 		}
 		return nil
@@ -200,7 +207,7 @@ func SetProxy(opt *Options) error {
 		bypassSet = opt.BypassSet
 	}
 	if proxy == "" || (!bypassSet && bypass == "") {
-		config, err := QueryProxySettings(nil)
+		config, err := QueryProxySettings(opt)
 		if err != nil {
 			return err
 		}
@@ -224,11 +231,14 @@ func SetProxy(opt *Options) error {
 		return err
 	}
 
-	return refreshAndApplySettings([]InternetPerConnOption{
+	err = refreshAndApplySettings([]InternetPerConnOption{
 		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT},
 		{dwOption: INTERNET_PER_CONN_PROXY_SERVER, dwValue: uintptr(unsafe.Pointer(proxyPtr))},
 		{dwOption: INTERNET_PER_CONN_PROXY_BYPASS, dwValue: uintptr(unsafe.Pointer(bypassPtr))},
 	}, opt)
+	runtime.KeepAlive(proxyPtr)
+	runtime.KeepAlive(bypassPtr)
+	return err
 }
 
 func SetPac(opt *Options) error {
@@ -241,7 +251,7 @@ func SetPac(opt *Options) error {
 		pacUrl = opt.PACURL
 	}
 	if pacUrl == "" {
-		config, err := QueryProxySettings(nil)
+		config, err := QueryProxySettings(opt)
 		if err != nil {
 			return err
 		}
@@ -255,10 +265,12 @@ func SetPac(opt *Options) error {
 		return err
 	}
 
-	return refreshAndApplySettings([]InternetPerConnOption{
+	err = refreshAndApplySettings([]InternetPerConnOption{
 		{dwOption: INTERNET_PER_CONN_FLAGS, dwValue: PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT},
 		{dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL, dwValue: uintptr(unsafe.Pointer(pacPtr))},
 	}, opt)
+	runtime.KeepAlive(pacPtr)
+	return err
 }
 
 func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
@@ -267,6 +279,17 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 			return nil, err
 		}
 		return queryProxySettingsRegistry(opt)
+	}
+
+	_, _, _ = procInternetSetOptionW.Call(0, INTERNET_OPTION_REFRESH, 0, 0)
+
+	var pszConn *uint16
+	if opt != nil && opt.Device != "" {
+		ptr, err := syscall.UTF16PtrFromString(opt.Device)
+		if err != nil {
+			return nil, err
+		}
+		pszConn = ptr
 	}
 
 	options := [4]InternetPerConnOption{
@@ -278,6 +301,7 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 
 	list := InternetPerConnOptionList{
 		dwSize:        uint32(unsafe.Sizeof(InternetPerConnOptionList{})),
+		pszConnection: pszConn,
 		dwOptionCount: 4,
 		pOptions:      &options[0],
 	}
@@ -295,9 +319,11 @@ func QueryProxySettings(opt *Options) (*ProxyConfig, error) {
 			INTERNET_OPTION_PER_CONNECTION_OPTION,
 			uintptr(unsafe.Pointer(&list)),
 			uintptr(unsafe.Pointer(&list.dwSize))); ret == 0 {
+			runtime.KeepAlive(pszConn)
 			return nil, fmt.Errorf("查询失败：%v", err)
 		}
 	}
+	runtime.KeepAlive(pszConn)
 
 	defer func() {
 		globalFree(options[1].dwValue)
@@ -347,7 +373,13 @@ func disableProxyRegistry(opt *Options) error {
 	if err := key.SetDWordValue("AutoDetect", 0); err != nil {
 		return err
 	}
-	return deleteRegistryValue(key, "AutoConfigURL")
+	if err := deleteRegistryValue(key, "AutoConfigURL"); err != nil {
+		return err
+	}
+	if opt == nil || opt.UserSID == "" {
+		notifyWinInetChanged()
+	}
+	return nil
 }
 
 func setProxyRegistry(opt *Options) error {
@@ -398,7 +430,13 @@ func setProxyRegistry(opt *Options) error {
 	if err := key.SetDWordValue("AutoDetect", 0); err != nil {
 		return err
 	}
-	return deleteRegistryValue(key, "AutoConfigURL")
+	if err := deleteRegistryValue(key, "AutoConfigURL"); err != nil {
+		return err
+	}
+	if opt == nil || opt.UserSID == "" {
+		notifyWinInetChanged()
+	}
+	return nil
 }
 
 func setPacRegistry(opt *Options) error {
@@ -433,7 +471,13 @@ func setPacRegistry(opt *Options) error {
 	if err := key.SetDWordValue("AutoDetect", 0); err != nil {
 		return err
 	}
-	return key.SetStringValue("AutoConfigURL", pacUrl)
+	if err := key.SetStringValue("AutoConfigURL", pacUrl); err != nil {
+		return err
+	}
+	if opt == nil || opt.UserSID == "" {
+		notifyWinInetChanged()
+	}
+	return nil
 }
 
 func queryProxySettingsRegistry(opt *Options) (*ProxyConfig, error) {
@@ -500,8 +544,18 @@ func getString(val uintptr) string {
 	if val == 0 {
 		return ""
 	}
-	//nolint:unsafeptr // WinINet allocates NUL-terminated UTF-16 strings via GlobalAlloc.
-	return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(val)))
+	n, _, _ := procLstrlenW.Call(val)
+	if n == 0 {
+		return ""
+	}
+	const maxUTF16Len = 1 << 20
+	if n > maxUTF16Len {
+		n = maxUTF16Len
+	}
+	buf := make([]uint16, n)
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&buf[0])), val, n*2)
+	runtime.KeepAlive(buf)
+	return windows.UTF16ToString(buf)
 }
 
 func globalFree(val uintptr) {

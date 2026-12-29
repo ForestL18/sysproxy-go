@@ -203,19 +203,31 @@ func queryGnomeSettings(e *Environment) (*ProxyConfig, error) {
 		"ftp_server":   FormatServer(settings["ftp_host"], settings["ftp_port"]),
 	}
 
-	bypassList := cleanOutput(settings["ignore-hosts"])
-	if bypassList != "" {
-		items := strings.Split(bypassList, ",")
-		for i, item := range items {
-			items[i] = cleanOutput(item)
-		}
-		config.Proxy.Bypass = strings.Join(items, ",")
-	}
+	config.Proxy.Bypass = parseGnomeIgnoreHosts(settings["ignore-hosts"])
 
 	config.PAC.Enable = cleanOutput(settings["mode"]) == "auto"
 	config.PAC.URL = cleanOutput(settings["autoconfig-url"])
 
 	return config, nil
+}
+
+func parseGnomeIgnoreHosts(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "@as") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "@as"))
+	}
+	bypassList := cleanOutput(trimmed)
+	if bypassList == "" {
+		return ""
+	}
+	parts := strings.Split(bypassList, ",")
+	items := make([]string, 0, len(parts))
+	for _, item := range parts {
+		if cleaned := cleanOutput(item); cleaned != "" {
+			items = append(items, cleaned)
+		}
+	}
+	return strings.Join(items, ",")
 }
 
 func normalizeLinuxBypass(bypass string) []string {
@@ -246,10 +258,6 @@ func formatGnomeIgnoreHosts(items []string) string {
 }
 
 func setGnomeProxy(e *Environment, config *ProxyConfig) error {
-	if err := execGsettings(e, "org.gnome.system.proxy", "mode", "manual"); err != nil {
-		return err
-	}
-
 	proxyTypes := map[string]struct{ host, port string }{
 		"http":  ParseServerString(config.Proxy.Servers["http_server"]),
 		"https": ParseServerString(config.Proxy.Servers["https_server"]),
@@ -258,7 +266,7 @@ func setGnomeProxy(e *Environment, config *ProxyConfig) error {
 	}
 
 	for proxyType, addr := range proxyTypes {
-		if addr.host != "" {
+		if addr.host != "" && addr.port != "" {
 			if err := execGsettings(e, fmt.Sprintf("org.gnome.system.proxy.%s", proxyType), "host", addr.host); err != nil {
 				return err
 			}
@@ -273,14 +281,18 @@ func setGnomeProxy(e *Environment, config *ProxyConfig) error {
 		return err
 	}
 
-	return execGsettings(e, "org.gnome.system.proxy", "use-same-proxy", fmt.Sprintf("%v", config.Proxy.SameForAll))
+	if err := execGsettings(e, "org.gnome.system.proxy", "use-same-proxy", fmt.Sprintf("%v", config.Proxy.SameForAll)); err != nil {
+		return err
+	}
+
+	return execGsettings(e, "org.gnome.system.proxy", "mode", "manual")
 }
 
 func setGnomePac(e *Environment, config *ProxyConfig) error {
-	if err := execGsettings(e, "org.gnome.system.proxy", "mode", "auto"); err != nil {
+	if err := execGsettings(e, "org.gnome.system.proxy", "autoconfig-url", config.PAC.URL); err != nil {
 		return err
 	}
-	return execGsettings(e, "org.gnome.system.proxy", "autoconfig-url", config.PAC.URL)
+	return execGsettings(e, "org.gnome.system.proxy", "mode", "auto")
 }
 
 func clearGnomeProxy(e *Environment) error {
@@ -349,10 +361,6 @@ func setKDEProxy(e *Environment, config *ProxyConfig) error {
 
 	group := "Proxy Settings"
 
-	if err := execKDEConfig(e, cmd, "ProxyType", "1", group); err != nil {
-		return err
-	}
-
 	servers := map[string]string{
 		"httpProxy":  formatKDEProxyServer(config.Proxy.Servers["http_server"], "http"),
 		"httpsProxy": formatKDEProxyServer(config.Proxy.Servers["https_server"], "http"),
@@ -378,6 +386,10 @@ func setKDEProxy(e *Environment, config *ProxyConfig) error {
 	if err := execKDEConfig(e, cmd, "UseSameProxy", sameProxy, group); err != nil {
 		return err
 	}
+
+	if err := execKDEConfig(e, cmd, "ProxyType", "1", group); err != nil {
+		return err
+	}
 	return notifyKDEProxyChange(e)
 }
 
@@ -389,11 +401,10 @@ func setKDEPac(e *Environment, config *ProxyConfig) error {
 
 	group := "Proxy Settings"
 
-	if err := execKDEConfig(e, cmd, "ProxyType", "2", group); err != nil {
+	if err := execKDEConfig(e, cmd, "Proxy Config Script", config.PAC.URL, group); err != nil {
 		return err
 	}
-
-	if err := execKDEConfig(e, cmd, "Proxy Config Script", config.PAC.URL, group); err != nil {
+	if err := execKDEConfig(e, cmd, "ProxyType", "2", group); err != nil {
 		return err
 	}
 	return notifyKDEProxyChange(e)
@@ -427,9 +438,26 @@ func formatKDEProxyServer(server, scheme string) string {
 }
 
 func parseKDEProxyServer(server string) string {
-	server = strings.TrimPrefix(server, "http://")
-	server = strings.TrimPrefix(server, "socks://")
-	return strings.ReplaceAll(server, " ", ":")
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return ""
+	}
+	lower := strings.ToLower(server)
+	for _, prefix := range []string{"https://", "http://", "socks5://", "socks://", "ftp://"} {
+		if strings.HasPrefix(lower, prefix) {
+			server = server[len(prefix):]
+			break
+		}
+	}
+	server = strings.TrimSpace(server)
+	if idx := strings.LastIndex(server, " "); idx > 0 {
+		host := strings.TrimSpace(server[:idx])
+		port := strings.TrimSpace(server[idx+1:])
+		if host != "" && port != "" {
+			return FormatServer(host, port)
+		}
+	}
+	return server
 }
 
 func notifyKDEProxyChange(e *Environment) error {

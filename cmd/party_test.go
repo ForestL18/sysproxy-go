@@ -296,3 +296,63 @@ func TestClaimAndSetAutoRunSelfHealGuard(t *testing.T) {
 		t.Fatalf("unexpected state: %+v", st)
 	}
 }
+
+func TestBootGuardSkipsDisableWhenStateAlreadyDisabled(t *testing.T) {
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "state.json")
+	lf := filepath.Join(dir, "sysproxy.lock")
+
+	if err := sysproxy.WriteGuardState(sf, &sysproxy.GuardState{
+		BootID:       "boot-old",
+		AutoRun:      boolPtr(false),
+		ProxyEnabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var disabled, uninstalled int32
+	deps := bootGuardDeps{
+		currentBootID:  func() (string, error) { return "boot-new", nil },
+		disableProxy:   func(*sysproxy.Options) error { atomic.AddInt32(&disabled, 1); return nil },
+		uninstallGuard: func() error { atomic.AddInt32(&uninstalled, 1); return nil },
+		pollInterval:   10 * time.Millisecond,
+		retryDelay:     5 * time.Millisecond,
+		retryAttempts:  3,
+	}
+
+	if err := runBootGuard(context.Background(), &sysproxy.Options{}, sf, lf, 100*time.Millisecond, nil, "mihomo-party", deps); err != nil {
+		t.Fatalf("runBootGuard failed: %v", err)
+	}
+	if disabled != 0 || uninstalled != 1 {
+		t.Fatalf("expected disabled=0 uninstalled=1 for stale disabled state, got disabled=%d uninstalled=%d", disabled, uninstalled)
+	}
+}
+
+func TestMarkProxyStateInstallGuardFailureDoesNotPersistEnabled(t *testing.T) {
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "state.json")
+	lf := filepath.Join(dir, "sysproxy.lock")
+
+	if err := sysproxy.WriteGuardState(sf, &sysproxy.GuardState{
+		BootID:       "boot-1",
+		ProxyEnabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := bootGuardDeps{
+		currentBootID: func() (string, error) { return "boot-1", nil },
+		installGuard:  func(sysproxy.BootGuardConfig) error { return errors.New("blocked by AV") },
+	}
+
+	if err := markProxyStateWithDeps(true, sf, sysproxy.BootGuardConfig{StateFile: sf, LockFile: lf}, deps); err == nil {
+		t.Fatalf("expected error when installGuard fails")
+	}
+	st, ok, err := sysproxy.ReadGuardState(sf)
+	if err != nil || !ok {
+		t.Fatalf("ReadGuardState failed: ok=%v err=%v", ok, err)
+	}
+	if st.ProxyEnabled {
+		t.Fatalf("ProxyEnabled must stay false when installGuard fails")
+	}
+}

@@ -1,7 +1,7 @@
 package sysproxy
 
 import (
-	"fmt"
+	"net"
 	"strings"
 )
 
@@ -35,7 +35,7 @@ func FormatServer(host, port string) string {
 		return ""
 	}
 
-	return fmt.Sprintf("%s:%s", host, port)
+	return net.JoinHostPort(host, port)
 }
 
 func cleanOutput(s string) string {
@@ -44,13 +44,20 @@ func cleanOutput(s string) string {
 }
 
 func ParseServerString(server string) serverAddr {
+	server = strings.TrimSpace(server)
 	if server == "" {
 		return serverAddr{}
 	}
-	lastIndex := strings.LastIndex(server, ":")
-	if lastIndex == -1 {
+	if host, port, err := net.SplitHostPort(server); err == nil {
+		return serverAddr{
+			host: host,
+			port: port,
+		}
+	}
+	if strings.ContainsAny(server, "[]") || strings.Count(server, ":") != 1 {
 		return serverAddr{}
 	}
+	lastIndex := strings.LastIndex(server, ":")
 	return serverAddr{
 		host: server[:lastIndex],
 		port: server[lastIndex+1:],

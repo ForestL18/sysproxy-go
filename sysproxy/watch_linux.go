@@ -56,12 +56,19 @@ func waitGnomeProxySettingsChange(ctx context.Context, e *Environment, ready fun
 	changed := make(chan struct{}, 1)
 	errCh := make(chan error, len(schemas))
 	var wg sync.WaitGroup
+	var startedWg sync.WaitGroup
 
 	for _, schema := range schemas {
 		wg.Add(1)
+		startedWg.Add(1)
 		go func(schema string) {
 			defer wg.Done()
-			if err := waitGsettingsSchemaChange(monitorCtx, e, schema, changed); err != nil {
+			var startOnce sync.Once
+			markStarted := func() {
+				startOnce.Do(startedWg.Done)
+			}
+			defer markStarted()
+			if err := waitGsettingsSchemaChange(monitorCtx, e, schema, changed, markStarted); err != nil {
 				select {
 				case errCh <- err:
 				case <-monitorCtx.Done():
@@ -75,6 +82,7 @@ func waitGnomeProxySettingsChange(ctx context.Context, e *Environment, ready fun
 		close(errCh)
 	}()
 
+	startedWg.Wait()
 	if ready != nil {
 		ready()
 	}
@@ -102,7 +110,7 @@ func waitGnomeProxySettingsChange(ctx context.Context, e *Environment, ready fun
 	}
 }
 
-func waitGsettingsSchemaChange(ctx context.Context, e *Environment, schema string, changed chan<- struct{}) error {
+func waitGsettingsSchemaChange(ctx context.Context, e *Environment, schema string, changed chan<- struct{}, onStarted func()) error {
 	cmd := execAsCurrentUserContext(ctx, e.ctx, "gsettings", "monitor", schema)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -114,6 +122,9 @@ func waitGsettingsSchemaChange(ctx context.Context, e *Environment, schema strin
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 GNOME 代理设置监听失败：%s: %w", schema, err)
+	}
+	if onStarted != nil {
+		onStarted()
 	}
 
 	scanner := bufio.NewScanner(stdout)

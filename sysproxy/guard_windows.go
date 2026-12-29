@@ -5,6 +5,8 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -17,6 +19,14 @@ const (
 	winLegacyRunOnceValueName = "MihomoPartyResetSysProxy"
 )
 
+func windowsConhostPath() string {
+	systemRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	return filepath.Join(systemRoot, "System32", "conhost.exe")
+}
+
 // InstallBootGuard registers sysproxy boot-guard under HKCU\...\Run so it is
 // never consumed and lost by Windows 11's delayed Explorer RunOnce pass.
 func InstallBootGuard(cfg BootGuardConfig) error {
@@ -26,7 +36,7 @@ func InstallBootGuard(cfg BootGuardConfig) error {
 	}
 
 	args := []string{
-		"conhost.exe",
+		quoteWinArg(windowsConhostPath()),
 		"--headless",
 		quoteWinArg(cfg.Executable),
 		"boot-guard",
@@ -86,8 +96,4 @@ func clearLegacyRunOnce() {
 	}
 	defer key.Close()
 	_ = key.DeleteValue(winLegacyRunOnceValueName)
-}
-
-func quoteWinArg(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }

@@ -32,9 +32,9 @@ type Options struct {
 }
 
 type Request struct {
-	Server string `json:"server"`
-	Bypass string `json:"bypass"`
-	URL    string `json:"url"`
+	Server string  `json:"server"`
+	Bypass *string `json:"bypass"`
+	URL    string  `json:"url"`
 
 	Device           string `json:"device,omitempty"`
 	OnlyActiveDevice bool   `json:"only_active_device,omitempty"`
@@ -82,7 +82,7 @@ func Listen(opt Options) (net.Listener, error) {
 		if err != nil {
 			return nil, fmt.Errorf("unix listen error: %w", err)
 		}
-		_ = os.Chmod(address, 0o666)
+		_ = os.Chmod(address, 0o600)
 		return listener, nil
 	default:
 		return nil, fmt.Errorf("unsupported listen network: %s", network)
@@ -123,7 +123,7 @@ func method(method string, next http.HandlerFunc) http.HandlerFunc {
 }
 
 func ping(w http.ResponseWriter, _ *http.Request) {
-	sendJSON(w, "ok", "pong")
+	sendJSON(w, http.StatusOK, "ok", "pong")
 }
 
 func status(w http.ResponseWriter, r *http.Request) {
@@ -131,10 +131,10 @@ func status(w http.ResponseWriter, r *http.Request) {
 	status, err := sysproxy.QueryProxySettings(optionsFromQuery(r))
 	log.Println("QueryProxySettings took:", time.Since(start))
 	if err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, status)
+	writeJSON(w, http.StatusOK, status)
 }
 
 func events(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +173,7 @@ func events(w http.ResponseWriter, r *http.Request) {
 func pac(w http.ResponseWriter, r *http.Request) {
 	var req Request
 	if err := decodeRequest(r, &req); err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -181,7 +181,7 @@ func pac(w http.ResponseWriter, r *http.Request) {
 	err := sysproxy.SetPac(&sysproxy.Options{PACURL: req.URL, Device: req.Device, OnlyActiveDevice: req.OnlyActiveDevice})
 	log.Println("SetPac took:", time.Since(start), "\nURL:", req.URL)
 	if err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -190,15 +190,27 @@ func pac(w http.ResponseWriter, r *http.Request) {
 func proxy(w http.ResponseWriter, r *http.Request) {
 	var req Request
 	if err := decodeRequest(r, &req); err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusBadRequest, err)
 		return
 	}
 
+	bypass := ""
+	bypassSet := req.Bypass != nil
+	if req.Bypass != nil {
+		bypass = *req.Bypass
+	}
+
 	start := time.Now()
-	err := sysproxy.SetProxy(&sysproxy.Options{Proxy: req.Server, Bypass: req.Bypass, Device: req.Device, OnlyActiveDevice: req.OnlyActiveDevice})
-	log.Println("SetProxy took:", time.Since(start), "\nserver:", req.Server, "\nbypass:", req.Bypass)
+	err := sysproxy.SetProxy(&sysproxy.Options{
+		Proxy:            req.Server,
+		Bypass:           bypass,
+		BypassSet:        bypassSet,
+		Device:           req.Device,
+		OnlyActiveDevice: req.OnlyActiveDevice,
+	})
+	log.Println("SetProxy took:", time.Since(start), "\nserver:", req.Server, "\nbypass:", bypass)
 	if err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -207,7 +219,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 func disable(w http.ResponseWriter, r *http.Request) {
 	var req Request
 	if err := decodeRequest(r, &req); err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusBadRequest, err)
 		return
 	}
 
@@ -215,7 +227,7 @@ func disable(w http.ResponseWriter, r *http.Request) {
 	err := sysproxy.DisableProxy(&sysproxy.Options{Device: req.Device, OnlyActiveDevice: req.OnlyActiveDevice})
 	log.Println("DisableProxy took:", time.Since(start))
 	if err != nil {
-		sendError(w, err)
+		sendError(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -249,15 +261,16 @@ func sendEvent(w http.ResponseWriter, flusher http.Flusher, event string, v any)
 	flusher.Flush()
 }
 
-func sendJSON(w http.ResponseWriter, status string, message string) {
-	writeJSON(w, Response{Status: status, Message: message})
+func sendJSON(w http.ResponseWriter, statusCode int, status string, message string) {
+	writeJSON(w, statusCode, Response{Status: status, Message: message})
 }
 
-func sendError(w http.ResponseWriter, err error) {
-	sendJSON(w, "error", err.Error())
+func sendError(w http.ResponseWriter, statusCode int, err error) {
+	sendJSON(w, statusCode, "error", err.Error())
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, statusCode int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -72,6 +72,12 @@ var proxyCmd = &cobra.Command{
 			var stop context.CancelFunc
 			ctx, stop = signal.NotifyContext(ctx, os.Interrupt)
 			defer stop()
+			if err := waitProxyServerAvailable(ctx, opts.Proxy); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil
+				}
+				return fmt.Errorf("设置代理失败：%w", err)
+			}
 		}
 
 		lock, err := acquireFileLock()
@@ -80,14 +86,18 @@ var proxyCmd = &cobra.Command{
 		}
 		defer lock.Release()
 
-		if err := setProxy(ctx, opts); err != nil {
+		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
 			}
 			return fmt.Errorf("设置代理失败：%w", err)
 		}
+		if err := sysproxy.SetProxy(opts); err != nil {
+			return fmt.Errorf("设置代理失败：%w", err)
+		}
 		if stateFile != "" {
 			if err := markProxyState(true); err != nil {
+				_ = sysproxy.DisableProxy(opts)
 				return err
 			}
 		}
@@ -117,6 +127,7 @@ var pacCmd = &cobra.Command{
 		}
 		if stateFile != "" {
 			if err := markProxyState(true); err != nil {
+				_ = sysproxy.DisableProxy(opts)
 				return err
 			}
 		}
@@ -236,72 +247,89 @@ var guardCmd = &cobra.Command{
 		fmt.Println("代理已设置，开始守护...")
 
 		for {
-			watchCtx, cancelWatch, watchReady, watchErr := startGuardWatch(ctx, watchOpts)
-			select {
-			case <-ctx.Done():
-				cancelWatch()
-				return nil
-			case <-watchReady:
-			}
-
-			current, err := queryGuardSnapshot(mode, opts)
+			cont, err := runGuardIteration(ctx, mode, opts, watchOpts, expected)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "检查代理设置失败：", err)
-				if !waitGuardNextChange(ctx, cancelWatch, watchErr) {
-					return nil
-				}
-				continue
+				return err
 			}
-
-			if !reflect.DeepEqual(expected, current) {
-				fmt.Println("检测到代理设置变更，正在恢复...")
-				if err := applyGuardSettings(ctx, mode, opts); err != nil {
-					if errors.Is(err, context.Canceled) {
-						return nil
-					}
-					fmt.Fprintln(os.Stderr, "恢复代理设置失败：", err)
-					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return nil
-					}
-					continue
-				}
-				current, err = queryGuardSnapshot(mode, opts)
-				if err != nil {
-					fmt.Fprintln(os.Stderr, "恢复后检查代理设置失败：", err)
-					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return nil
-					}
-					continue
-				}
-				if !reflect.DeepEqual(expected, current) {
-					fmt.Fprintf(os.Stderr, "恢复后代理设置仍不匹配：expected=%+v current=%+v\n", expected, current)
-					if !waitGuardNextChange(ctx, nil, watchErr) {
-						return nil
-					}
-					continue
-				}
-				fmt.Println("代理设置已恢复")
-			}
-
-			select {
-			case <-ctx.Done():
-				cancelWatch()
+			if !cont {
 				return nil
-			case err := <-watchErr:
-				if err == nil {
-					continue
-				}
-				if errors.Is(err, context.Canceled) {
-					return nil
-				}
-				return fmt.Errorf("监听代理设置失败：%w", err)
-			case <-watchCtx.Done():
-				if ctx.Err() != nil {
-					return nil
-				}
 			}
 		}
 	},
+}
+
+func runGuardIteration(
+	ctx context.Context,
+	mode guardMode,
+	opts *sysproxy.Options,
+	watchOpts *sysproxy.Options,
+	expected guardSnapshot,
+) (bool, error) {
+	watchCtx, cancelWatch, watchReady, watchErr := startGuardWatch(ctx, watchOpts)
+	defer cancelWatch()
+
+	select {
+	case <-ctx.Done():
+		return false, nil
+	case <-watchReady:
+	}
+
+	current, err := queryGuardSnapshot(mode, opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "检查代理设置失败：", err)
+		return waitGuardNextChange(ctx, cancelWatch, watchErr), nil
+	}
+
+	if !reflect.DeepEqual(expected, current) {
+		fmt.Println("检测到代理设置变更，正在恢复...")
+		// Cancel and drain the active watch before self-writing so our own recovery does not
+		// trigger a redundant watch cycle.
+		cancelWatch()
+		<-watchErr
+		backoff := func() bool {
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return false
+			case <-timer.C:
+				return true
+			}
+		}
+		if err := applyGuardSettings(ctx, mode, opts); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return false, nil
+			}
+			fmt.Fprintln(os.Stderr, "恢复代理设置失败：", err)
+			return backoff(), nil
+		}
+		current, err = queryGuardSnapshot(mode, opts)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "恢复后检查代理设置失败：", err)
+			return backoff(), nil
+		}
+		if !reflect.DeepEqual(expected, current) {
+			fmt.Fprintf(os.Stderr, "恢复后代理设置仍不匹配：expected=%+v current=%+v\n", expected, current)
+			return backoff(), nil
+		}
+		fmt.Println("代理设置已恢复")
+		return true, nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return false, nil
+	case err := <-watchErr:
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, context.Canceled) {
+			return false, nil
+		}
+		return false, fmt.Errorf("监听代理设置失败：%w", err)
+	case <-watchCtx.Done():
+		return ctx.Err() == nil, nil
+	}
 }
 
 type guardMode string
@@ -441,11 +469,7 @@ func queryGuardSnapshot(mode guardMode, opts *sysproxy.Options) (guardSnapshot, 
 }
 
 func guardQueryOptions(opts *sysproxy.Options) *sysproxy.Options {
-	queryOpts := cloneOptions(opts)
-	if runtime.GOOS == "windows" && queryOpts.Device == "" {
-		queryOpts.UseRegistry = true
-	}
-	return queryOpts
+	return cloneOptions(opts)
 }
 
 func newGuardSnapshot(mode guardMode, config *sysproxy.ProxyConfig) guardSnapshot {

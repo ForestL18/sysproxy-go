@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const networksetupBin = "/usr/sbin/networksetup"
@@ -208,12 +209,12 @@ func getQueryServices(opt *Options) ([]string, error) {
 	if opt != nil && opt.Device != "" {
 		return []string{opt.Device}, nil
 	}
-	if opt != nil {
-		return getNetworkServices(opt.OnlyActiveDevice)
+	if opt != nil && opt.OnlyActiveDevice {
+		return getNetworkServices(true)
 	}
 
 	services, err := getNetworkServices(true)
-	if err == nil {
+	if err == nil && len(services) > 0 {
 		return services, nil
 	}
 	return getNetworkServices(false)
@@ -307,46 +308,21 @@ func newNetworksetupCmd(args ...string) *exec.Cmd {
 	return cmd
 }
 
-func execNetworksetupConcurrent(service string, commands [][]string) error {
-	errChan := make(chan error, len(commands))
-	var wg sync.WaitGroup
-
-	for _, cmd := range commands {
-		wg.Add(1)
-		go func(args []string) {
-			defer wg.Done()
-			if err := newNetworksetupCmd(args...).Run(); err != nil {
-				errChan <- fmt.Errorf("执行 networksetup %v 时出错，服务 %s: %w", args, service, err)
-			}
-		}(append([]string{cmd[0]}, append([]string{service}, cmd[1:]...)...))
-	}
-
-	go func() {
-		wg.Wait()
-		close(errChan)
-	}()
-
-	for err := range errChan {
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 func execNetworksetupSerial(service string, commands [][]string) error {
 	for _, cmd := range commands {
 		args := append([]string{cmd[0]}, append([]string{service}, cmd[1:]...)...)
 		if err := newNetworksetupCmd(args...).Run(); err != nil {
-			return fmt.Errorf("执行 networksetup %v 时出错，服务 %s: %w", args, service, err)
+			time.Sleep(50 * time.Millisecond)
+			if retryErr := newNetworksetupCmd(args...).Run(); retryErr != nil {
+				return fmt.Errorf("执行 networksetup %v 时出错，服务 %s: %w", args, service, retryErr)
+			}
 		}
 	}
 	return nil
 }
 
 func applyNetworkServices(services []string, commands [][]string, concurrent bool, allowPartial bool) error {
-	if !concurrent {
+	if !concurrent || len(services) <= 1 {
 		var firstErr error
 		successCount := 0
 		for _, service := range services {
@@ -370,21 +346,28 @@ func applyNetworkServices(services []string, commands [][]string, concurrent boo
 	type svcResult struct {
 		err error
 	}
+	workerCount := min(len(services), 4)
+	jobs := make(chan string, len(services))
 	resChan := make(chan svcResult, len(services))
 	var wg sync.WaitGroup
 
-	for _, service := range services {
+	for range workerCount {
 		wg.Add(1)
-		go func(svc string) {
+		go func() {
 			defer wg.Done()
-			resChan <- svcResult{err: execNetworksetupConcurrent(svc, commands)}
-		}(service)
+			for svc := range jobs {
+				resChan <- svcResult{err: execNetworksetupSerial(svc, commands)}
+			}
+		}()
 	}
 
-	go func() {
-		wg.Wait()
-		close(resChan)
-	}()
+	for _, service := range services {
+		jobs <- service
+	}
+	close(jobs)
+
+	wg.Wait()
+	close(resChan)
 
 	var firstErr error
 	successCount := 0

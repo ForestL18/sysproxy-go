@@ -64,13 +64,18 @@ func WaitProxySettingsChangeReady(ctx context.Context, opt *Options, ready func(
 	}
 
 	done := make(chan struct{})
-	defer close(done)
+	watcherDone := make(chan struct{})
 	go func() {
+		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
 			_ = windows.SetEvent(cancelEvent)
 		case <-done:
 		}
+	}()
+	defer func() {
+		close(done)
+		<-watcherDone
 	}()
 
 	index, err := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)

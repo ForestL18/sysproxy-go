@@ -89,11 +89,14 @@ func markProxyStateWithDeps(enabled bool, sf string, cfg sysproxy.BootGuardConfi
 		state.BootID = bootID
 	}
 	state.ProxyEnabled = enabled
+	if enabled {
+		if err := deps.installGuard(cfg); err != nil {
+			return err
+		}
+		return sysproxy.WriteGuardState(sf, state)
+	}
 	if err := sysproxy.WriteGuardState(sf, state); err != nil {
 		return err
-	}
-	if enabled {
-		return deps.installGuard(cfg)
 	}
 	return deps.uninstallGuard()
 }
@@ -248,7 +251,7 @@ func runBootGuard(
 		return err
 	}
 
-	state, _, err := sysproxy.ReadGuardState(sf)
+	state, exists, err := sysproxy.ReadGuardState(sf)
 	if err != nil {
 		lock.Release()
 		return err
@@ -258,6 +261,13 @@ func runBootGuard(
 	if state.BootID != "" && state.BootID == currentBoot {
 		lock.Release()
 		return nil
+	}
+	// Stale guard entry left over after proxy was already disabled: self-heal without
+	// wiping another tool's system proxy.
+	if exists && !state.ProxyEnabled {
+		err := deps.uninstallGuard()
+		lock.Release()
+		return err
 	}
 
 	autoRun := resolveBootGuardAutoRun(autoRunOverride, state, desktopName, deps)
@@ -298,12 +308,15 @@ afterWait:
 	}
 	defer lock.Release()
 
-	state, _, err = sysproxy.ReadGuardState(sf)
+	state, exists, err = sysproxy.ReadGuardState(sf)
 	if err != nil {
 		return err
 	}
 	if state.BootID != "" && state.BootID == currentBoot {
 		return nil
+	}
+	if exists && !state.ProxyEnabled {
+		return deps.uninstallGuard()
 	}
 	return disableAndFinalize(ctx, opts, sf, state, deps)
 }
@@ -384,12 +397,12 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&lockFile, "lock-file", "", "跨进程互斥锁文件路径")
 	rootCmd.PersistentFlags().StringVar(&stateFile, "state-file", "", "系统代理守卫状态文件路径")
 	rootCmd.PersistentFlags().DurationVar(&guardWait, "guard-wait", defaultGuardWait, "开机守卫等待 Party 接管的默认最长时间")
+	rootCmd.PersistentFlags().StringVar(&autoRunDesktop, "autorun-desktop", "mihomo-party", "Linux 下检测的 autostart .desktop 名称")
 
 	claimCmd.Flags().StringVar(&autoRunMode, "autorun", "auto", "可选：同时更新自启动状态（auto/true/false）")
 
 	setAutoRunCmd.Flags().StringVar(&autoRunEnabled, "enabled", "", "是否启用 Party 自启动（true/false）")
 
 	bootGuardCmd.Flags().StringVar(&autoRunMode, "autorun", "auto", "是否启用了 Party 自启动：auto（读取状态文件）/ true / false")
-	bootGuardCmd.Flags().StringVar(&autoRunDesktop, "autorun-desktop", "mihomo-party", "Linux 下检测的 autostart .desktop 名称")
 	bootGuardCmd.Flags().DurationVar(&waitParty, "wait-party", defaultGuardWait, "启用自启动时等待 Party 接管的最长时间")
 }
