@@ -13,11 +13,20 @@ import (
 )
 
 const (
-	winRunKeyPath             = `Software\Microsoft\Windows\CurrentVersion\Run`
-	winRunValueName           = "MihomoPartySysProxyGuard"
-	winLegacyRunOnceKeyPath   = `Software\Microsoft\Windows\CurrentVersion\RunOnce`
+	winRunOnceKeyPath         = `Software\Microsoft\Windows\CurrentVersion\RunOnce`
+	winGuardValueName         = "MihomoPartySysProxyGuard"
+	winLegacyRunKeyPath       = `Software\Microsoft\Windows\CurrentVersion\Run`
+	winLegacyRunValueName     = "MihomoPartySysProxyGuard"
 	winLegacyRunOnceValueName = "MihomoPartyResetSysProxy"
 )
+
+// ShouldInstallBootGuard reports whether Windows should register a logon boot-guard.
+// Only install when Party auto-run is disabled or unknown; when Party auto-run is
+// explicitly enabled, Party's own logon task takes over on next boot without adding
+// an extra startup entry.
+func ShouldInstallBootGuard(autoRun *bool) bool {
+	return autoRun == nil || !*autoRun
+}
 
 func windowsConhostPath() string {
 	systemRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
@@ -27,16 +36,9 @@ func windowsConhostPath() string {
 	return filepath.Join(systemRoot, "System32", "conhost.exe")
 }
 
-// InstallBootGuard registers sysproxy boot-guard under HKCU\...\Run so it is
-// never consumed and lost by Windows 11's delayed Explorer RunOnce pass.
-func InstallBootGuard(cfg BootGuardConfig) error {
-	cfg, err := normalizeGuardConfig(cfg)
-	if err != nil {
-		return err
-	}
-
+func buildWindowsBootGuardCommand(conhostPath string, cfg BootGuardConfig) string {
 	args := []string{
-		quoteWinArg(windowsConhostPath()),
+		quoteWinArg(conhostPath),
 		"--headless",
 		quoteWinArg(cfg.Executable),
 		"boot-guard",
@@ -48,39 +50,55 @@ func InstallBootGuard(cfg BootGuardConfig) error {
 		args = append(args, "--lock-file", quoteWinArg(cfg.LockFile))
 	}
 	args = append(args, "--wait-party", cfg.WaitParty.String())
-	cmdLine := strings.Join(args, " ")
+	return strings.Join(args, " ")
+}
 
-	key, _, err := registry.CreateKey(registry.CURRENT_USER, winRunKeyPath, registry.SET_VALUE)
+// InstallBootGuard registers sysproxy boot-guard under HKCU\...\RunOnce without the
+// "!" prefix so Windows removes the value before executing the command, keeping it
+// out of Task Manager / Settings Startup Apps while avoiding delete-after-run races.
+func InstallBootGuard(cfg BootGuardConfig) error {
+	cfg, err := normalizeGuardConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("打开 Windows Run 注册表键失败: %w", err)
+		return err
+	}
+
+	cmdLine := buildWindowsBootGuardCommand(windowsConhostPath(), cfg)
+
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, winRunOnceKeyPath, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("打开 Windows RunOnce 注册表键失败: %w", err)
 	}
 	defer key.Close()
 
-	if err := key.SetStringValue(winRunValueName, cmdLine); err != nil {
-		return fmt.Errorf("写入 Windows Run 守卫项失败: %w", err)
+	if err := key.SetStringValue(winGuardValueName, cmdLine); err != nil {
+		return fmt.Errorf("写入 Windows RunOnce 守卫项失败: %w", err)
 	}
 
-	clearLegacyRunOnce()
+	_ = deleteRegistryValueIfExists(winRunOnceKeyPath, winLegacyRunOnceValueName)
+	_ = deleteRegistryValueIfExists(winLegacyRunKeyPath, winLegacyRunValueName)
 	return nil
 }
 
-// UninstallBootGuard removes the HKCU\...\Run boot-guard entry and any legacy RunOnce entry.
+// UninstallBootGuard removes the HKCU\...\RunOnce boot-guard entry and any legacy
+// Run / RunOnce entries.
 func UninstallBootGuard() error {
-	clearLegacyRunOnce()
+	targets := []struct {
+		keyPath   string
+		valueName string
+		label     string
+	}{
+		{winRunOnceKeyPath, winGuardValueName, "Windows RunOnce 守卫项"},
+		{winRunOnceKeyPath, winLegacyRunOnceValueName, "旧版 Windows RunOnce 守卫项"},
+		{winLegacyRunKeyPath, winLegacyRunValueName, "旧版 Windows Run 守卫项"},
+	}
 
-	key, err := registry.OpenKey(registry.CURRENT_USER, winRunKeyPath, registry.SET_VALUE)
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return nil
+	var firstErr error
+	for _, target := range targets {
+		if err := deleteRegistryValueIfExists(target.keyPath, target.valueName); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("删除%s失败: %w", target.label, err)
 		}
-		return fmt.Errorf("打开 Windows Run 注册表键失败: %w", err)
 	}
-	defer key.Close()
-
-	if err := key.DeleteValue(winRunValueName); err != nil && !errors.Is(err, registry.ErrNotExist) {
-		return fmt.Errorf("删除 Windows Run 守卫项失败: %w", err)
-	}
-	return nil
+	return firstErr
 }
 
 // HasNativeAutoRunDisabled returns false on Windows because querying elevated
@@ -89,11 +107,18 @@ func HasNativeAutoRunDisabled(_ string) bool {
 	return false
 }
 
-func clearLegacyRunOnce() {
-	key, err := registry.OpenKey(registry.CURRENT_USER, winLegacyRunOnceKeyPath, registry.SET_VALUE)
+func deleteRegistryValueIfExists(keyPath, valueName string) error {
+	key, err := registry.OpenKey(registry.CURRENT_USER, keyPath, registry.SET_VALUE)
 	if err != nil {
-		return
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	defer key.Close()
-	_ = key.DeleteValue(winLegacyRunOnceValueName)
+
+	if err := key.DeleteValue(valueName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
 }

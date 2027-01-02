@@ -356,3 +356,151 @@ func TestMarkProxyStateInstallGuardFailureDoesNotPersistEnabled(t *testing.T) {
 		t.Fatalf("ProxyEnabled must stay false when installGuard fails")
 	}
 }
+
+func TestWindowsConditionalGuardPolicyOnMarkAndSetAutoRun(t *testing.T) {
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "state.json")
+	lf := filepath.Join(dir, "sysproxy.lock")
+
+	var installed, uninstalled int32
+	winPolicy := func(ar *bool) bool {
+		return ar == nil || !*ar
+	}
+	deps := bootGuardDeps{
+		currentBootID:      func() (string, error) { return "boot-1", nil },
+		installGuard:       func(sysproxy.BootGuardConfig) error { atomic.AddInt32(&installed, 1); return nil },
+		uninstallGuard:     func() error { atomic.AddInt32(&uninstalled, 1); return nil },
+		shouldInstallGuard: winPolicy,
+	}
+	cfg := sysproxy.BootGuardConfig{StateFile: sf, LockFile: lf}
+
+	// AutoRun == nil -> installs guard.
+	if err := markProxyStateWithDeps(true, sf, cfg, deps); err != nil {
+		t.Fatalf("markProxyStateWithDeps(nil autorun) failed: %v", err)
+	}
+	if installed != 1 || uninstalled != 0 {
+		t.Fatalf("expected installed=1 uninstalled=0 for nil autorun, got %d, %d", installed, uninstalled)
+	}
+
+	// Enabling autorun while proxy is enabled -> uninstalls guard.
+	if err := runSetAutoRun(sf, lf, true, cfg, deps); err != nil {
+		t.Fatalf("runSetAutoRun(true) failed: %v", err)
+	}
+	if installed != 1 || uninstalled != 1 {
+		t.Fatalf("expected installed=1 uninstalled=1 after enabling autorun, got %d, %d", installed, uninstalled)
+	}
+
+	// Marking proxy enabled while AutoRun == true -> does not install guard, calls uninstallGuard, persists ProxyEnabled=true.
+	if err := markProxyStateWithDeps(true, sf, cfg, deps); err != nil {
+		t.Fatalf("markProxyStateWithDeps(autorun=true) failed: %v", err)
+	}
+	if installed != 1 || uninstalled != 2 {
+		t.Fatalf("expected installed=1 uninstalled=2 for autorun=true, got %d, %d", installed, uninstalled)
+	}
+	st, ok, err := sysproxy.ReadGuardState(sf)
+	if err != nil || !ok || !st.ProxyEnabled {
+		t.Fatalf("expected ProxyEnabled=true persisted, got ok=%v err=%v st=%+v", ok, err, st)
+	}
+
+	// Disabling autorun while proxy is enabled -> installs guard.
+	if err := runSetAutoRun(sf, lf, false, cfg, deps); err != nil {
+		t.Fatalf("runSetAutoRun(false) failed: %v", err)
+	}
+	if installed != 2 || uninstalled != 2 {
+		t.Fatalf("expected installed=2 uninstalled=2 after disabling autorun, got %d, %d", installed, uninstalled)
+	}
+
+	// Marking proxy enabled while AutoRun == false -> installs guard.
+	if err := markProxyStateWithDeps(true, sf, cfg, deps); err != nil {
+		t.Fatalf("markProxyStateWithDeps(autorun=false) failed: %v", err)
+	}
+	if installed != 3 || uninstalled != 2 {
+		t.Fatalf("expected installed=3 uninstalled=2 for autorun=false, got %d, %d", installed, uninstalled)
+	}
+
+	// Marking proxy disabled -> uninstalls guard.
+	if err := markProxyStateWithDeps(false, sf, cfg, deps); err != nil {
+		t.Fatalf("markProxyStateWithDeps(false) failed: %v", err)
+	}
+	if installed != 3 || uninstalled != 3 {
+		t.Fatalf("expected installed=3 uninstalled=3 after disabling proxy, got %d, %d", installed, uninstalled)
+	}
+
+	// Disabling autorun while proxy is disabled -> calls uninstallGuard, does NOT install guard.
+	if err := runSetAutoRun(sf, lf, false, cfg, deps); err != nil {
+		t.Fatalf("runSetAutoRun(false, proxy disabled) failed: %v", err)
+	}
+	if installed != 3 || uninstalled != 4 {
+		t.Fatalf("expected installed=3 uninstalled=4 when proxy disabled, got %d, %d", installed, uninstalled)
+	}
+}
+
+func TestRunEnsureGuardBranches(t *testing.T) {
+	dir := t.TempDir()
+	sf := filepath.Join(dir, "state.json")
+	lf := filepath.Join(dir, "sysproxy.lock")
+
+	var installed, uninstalled int32
+	winPolicy := func(ar *bool) bool {
+		return ar == nil || !*ar
+	}
+	deps := bootGuardDeps{
+		installGuard:       func(sysproxy.BootGuardConfig) error { atomic.AddInt32(&installed, 1); return nil },
+		uninstallGuard:     func() error { atomic.AddInt32(&uninstalled, 1); return nil },
+		shouldInstallGuard: winPolicy,
+	}
+	cfg := sysproxy.BootGuardConfig{StateFile: sf, LockFile: lf}
+
+	// Missing state file -> uninstall.
+	if err := runEnsureGuard(sf, lf, cfg, deps); err != nil {
+		t.Fatalf("runEnsureGuard(missing) failed: %v", err)
+	}
+	if installed != 0 || uninstalled != 1 {
+		t.Fatalf("expected 0, 1 for missing state, got %d, %d", installed, uninstalled)
+	}
+
+	// ProxyEnabled=false -> uninstall.
+	if err := sysproxy.WriteGuardState(sf, &sysproxy.GuardState{
+		BootID:       "boot-1",
+		AutoRun:      boolPtr(false),
+		ProxyEnabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runEnsureGuard(sf, lf, cfg, deps); err != nil {
+		t.Fatalf("runEnsureGuard(disabled) failed: %v", err)
+	}
+	if installed != 0 || uninstalled != 2 {
+		t.Fatalf("expected 0, 2 for disabled proxy, got %d, %d", installed, uninstalled)
+	}
+
+	// ProxyEnabled=true && AutoRun=true -> uninstall under Windows policy.
+	if err := sysproxy.WriteGuardState(sf, &sysproxy.GuardState{
+		BootID:       "boot-1",
+		AutoRun:      boolPtr(true),
+		ProxyEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runEnsureGuard(sf, lf, cfg, deps); err != nil {
+		t.Fatalf("runEnsureGuard(autorun=true) failed: %v", err)
+	}
+	if installed != 0 || uninstalled != 3 {
+		t.Fatalf("expected 0, 3 for autorun=true, got %d, %d", installed, uninstalled)
+	}
+
+	// ProxyEnabled=true && AutoRun=false -> install.
+	if err := sysproxy.WriteGuardState(sf, &sysproxy.GuardState{
+		BootID:       "boot-1",
+		AutoRun:      boolPtr(false),
+		ProxyEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runEnsureGuard(sf, lf, cfg, deps); err != nil {
+		t.Fatalf("runEnsureGuard(autorun=false) failed: %v", err)
+	}
+	if installed != 1 || uninstalled != 3 {
+		t.Fatalf("expected 1, 3 for autorun=false, got %d, %d", installed, uninstalled)
+	}
+}

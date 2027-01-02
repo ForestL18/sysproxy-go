@@ -37,6 +37,7 @@ type bootGuardDeps struct {
 	disableProxy          func(*sysproxy.Options) error
 	installGuard          func(sysproxy.BootGuardConfig) error
 	uninstallGuard        func() error
+	shouldInstallGuard    func(*bool) bool
 	nativeAutoRunDisabled func(string) bool
 	pollInterval          time.Duration
 	retryDelay            time.Duration
@@ -49,11 +50,33 @@ func defaultBootGuardDeps() bootGuardDeps {
 		disableProxy:          sysproxy.DisableProxy,
 		installGuard:          sysproxy.InstallBootGuard,
 		uninstallGuard:        sysproxy.UninstallBootGuard,
+		shouldInstallGuard:    sysproxy.ShouldInstallBootGuard,
 		nativeAutoRunDisabled: sysproxy.HasNativeAutoRunDisabled,
 		pollInterval:          bootGuardPollInterval,
 		retryDelay:            bootGuardRetryDelay,
 		retryAttempts:         bootGuardRetryAttempts,
 	}
+}
+
+func guardRequired(deps bootGuardDeps, autoRun *bool) bool {
+	if deps.shouldInstallGuard == nil {
+		return true
+	}
+	return deps.shouldInstallGuard(autoRun)
+}
+
+func callInstallGuard(deps bootGuardDeps, cfg sysproxy.BootGuardConfig) error {
+	if deps.installGuard == nil {
+		return nil
+	}
+	return deps.installGuard(cfg)
+}
+
+func callUninstallGuard(deps bootGuardDeps) error {
+	if deps.uninstallGuard == nil {
+		return nil
+	}
+	return deps.uninstallGuard()
 }
 
 func acquireFileLock() (*sysproxy.FileLock, error) {
@@ -90,15 +113,21 @@ func markProxyStateWithDeps(enabled bool, sf string, cfg sysproxy.BootGuardConfi
 	}
 	state.ProxyEnabled = enabled
 	if enabled {
-		if err := deps.installGuard(cfg); err != nil {
-			return err
+		if guardRequired(deps, state.AutoRun) {
+			if err := callInstallGuard(deps, cfg); err != nil {
+				return err
+			}
+		} else {
+			if err := callUninstallGuard(deps); err != nil {
+				return err
+			}
 		}
 		return sysproxy.WriteGuardState(sf, state)
 	}
 	if err := sysproxy.WriteGuardState(sf, state); err != nil {
 		return err
 	}
-	return deps.uninstallGuard()
+	return callUninstallGuard(deps)
 }
 
 func parseOptionalBool(val string) (*bool, error) {
@@ -196,10 +225,38 @@ func runSetAutoRun(sf, lf string, enabled bool, cfg sysproxy.BootGuardConfig, de
 	if err := sysproxy.WriteGuardState(sf, state); err != nil {
 		return err
 	}
-	if state.ProxyEnabled {
-		return deps.installGuard(cfg)
+	if state.ProxyEnabled && guardRequired(deps, state.AutoRun) {
+		return callInstallGuard(deps, cfg)
 	}
-	return nil
+	return callUninstallGuard(deps)
+}
+
+var ensureGuardCmd = &cobra.Command{
+	Use:   "ensure-guard",
+	Short: "按状态文件与当前平台策略同步开机守卫项（不修改系统代理）",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if stateFile == "" {
+			return fmt.Errorf("ensure-guard 需要指定 --state-file")
+		}
+		return runEnsureGuard(stateFile, lockFile, currentBootGuardConfig(), defaultBootGuardDeps())
+	},
+}
+
+func runEnsureGuard(sf, lf string, cfg sysproxy.BootGuardConfig, deps bootGuardDeps) error {
+	lock, err := sysproxy.AcquireFileLock(lf, defaultFileLockTimeout)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+
+	state, exists, err := sysproxy.ReadGuardState(sf)
+	if err != nil {
+		return err
+	}
+	if exists && state.ProxyEnabled && guardRequired(deps, state.AutoRun) {
+		return callInstallGuard(deps, cfg)
+	}
+	return callUninstallGuard(deps)
 }
 
 var bootGuardCmd = &cobra.Command{
@@ -386,12 +443,13 @@ func disableAndFinalize(
 			return err
 		}
 	}
-	return deps.uninstallGuard()
+	return callUninstallGuard(deps)
 }
 
 func init() {
 	rootCmd.AddCommand(claimCmd)
 	rootCmd.AddCommand(setAutoRunCmd)
+	rootCmd.AddCommand(ensureGuardCmd)
 	rootCmd.AddCommand(bootGuardCmd)
 
 	rootCmd.PersistentFlags().StringVar(&lockFile, "lock-file", "", "跨进程互斥锁文件路径")

@@ -45,6 +45,11 @@ func HasLinuxAutoRunDesktop(appName string) bool {
 	return err == nil
 }
 
+// ShouldInstallBootGuard reports whether Linux should register a logon boot-guard.
+func ShouldInstallBootGuard(_ *bool) bool {
+	return true
+}
+
 // HasNativeAutoRunDisabled checks whether the Linux autostart .desktop entry
 // for appName is absent.
 func HasNativeAutoRunDisabled(appName string) bool {

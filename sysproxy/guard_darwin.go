@@ -80,6 +80,11 @@ func UninstallBootGuard() error {
 	return nil
 }
 
+// ShouldInstallBootGuard reports whether macOS should register a logon boot-guard.
+func ShouldInstallBootGuard(_ *bool) bool {
+	return true
+}
+
 // HasNativeAutoRunDisabled returns false on macOS to avoid triggering System Events
 // Automation permission prompts at login.
 func HasNativeAutoRunDisabled(_ string) bool {

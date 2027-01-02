@@ -268,12 +268,18 @@ sysproxy pac --url http://127.0.0.1:10000/pac --state-file /path/to/sysproxy-sta
 sysproxy disable --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
 ```
 
+- **按状态文件同步开机守卫项（不修改系统代理）**：
+
+```bash
+sysproxy ensure-guard --state-file /path/to/sysproxy-state.json --lock-file /path/to/sysproxy.lock
+```
+
 - **开机自动执行的 `boot-guard`**：
-  - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MihomoPartySysProxyGuard`
+  - Windows：`HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce\MihomoPartySysProxyGuard`（仅在未开启 Party 自启动或自启动状态未知时按需写入，不出现在任务管理器/系统设置“启动应用”列表中；写入或卸载时自动清理旧版 `Run\MihomoPartySysProxyGuard` 与 `RunOnce\MihomoPartyResetSysProxy` 残留）
   - macOS：`~/Library/LaunchAgents/party.mihomo.sysproxy-guard.plist`
   - Linux：`$XDG_CONFIG_HOME/autostart/mihomo-party-sysproxy-guard.desktop`
 
 行为说明：
 - 若当前开机会话已被 Party `claim`（`boot_id` 一致），立即退出且保留代理与守卫项。
 - 未启用 Party 自启动时：立即关闭系统代理，仅在关闭成功后移除开机守卫项。
-- 已启用 Party 自启动时：等待 Party 接管（最长 `--wait-party`，默认 `30s`），接管后直接退出；超时仍未启动则兜底关闭系统代理并移除守卫项。
+- 已启用 Party 自启动时：Windows 下默认不注册额外开机守卫（由 Party 自身开机自启任务接管）；macOS / Linux 下等待 Party 接管（最长 `--wait-party`，默认 `30s`），接管后直接退出，超时仍未启动则兜底关闭系统代理并移除守卫项。
